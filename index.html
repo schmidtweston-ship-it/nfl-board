@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070708">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="description" content="NFL games, Chicago time, TV station.">
+  <title>NFL Board</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <style>
+    :root {
+      --bg: #070708;
+      --fg: #f4f4f1;
+      --mute: #9c9c96;
+      --line: #2a2a2c;
+      --chip: #161618;
+      --chip-on: #f4f4f1;
+      --chip-on-fg: #070708;
+      --live: #ffd400;
+      --pad: max(1.1rem, env(safe-area-inset-left));
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    body {
+      min-height: 100dvh;
+      padding: max(0.75rem, env(safe-area-inset-top)) var(--pad) max(2rem, env(safe-area-inset-bottom));
+      max-width: 42rem;
+      margin: 0 auto;
+    }
+    header { margin-bottom: 1.25rem; }
+    h1 {
+      margin: 0;
+      font-size: 0.82rem;
+      font-weight: 800;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: var(--mute);
+    }
+    #week-label {
+      margin: 0.35rem 0 0.9rem;
+      font-size: clamp(1.6rem, 7vw, 2.2rem);
+      font-weight: 800;
+      letter-spacing: -0.04em;
+      line-height: 1.05;
+    }
+    nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+    }
+    nav button {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: var(--chip);
+      color: var(--fg);
+      font: inherit;
+      font-size: 0.95rem;
+      font-weight: 700;
+      padding: 0.45rem 0.75rem;
+      border-radius: 999px;
+      min-height: 2.5rem;
+    }
+    nav button[aria-pressed="true"] {
+      background: var(--chip-on);
+      color: var(--chip-on-fg);
+      border-color: var(--chip-on);
+    }
+    nav.weeks button {
+      min-width: 2.6rem;
+      padding: 0.4rem 0.55rem;
+    }
+    .game {
+      padding: 1.15rem 0;
+      border-top: 1px solid var(--line);
+    }
+    .game:last-child { border-bottom: 1px solid var(--line); }
+    .matchup {
+      font-size: clamp(1.85rem, 8.2vw, 2.7rem);
+      font-weight: 800;
+      letter-spacing: -0.045em;
+      line-height: 1.02;
+    }
+    .time {
+      margin-top: 0.35rem;
+      font-size: clamp(1.2rem, 5.2vw, 1.55rem);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .time.live { color: var(--live); }
+    .station {
+      margin-top: 0.15rem;
+      font-size: clamp(1.05rem, 4.6vw, 1.35rem);
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: #e8e8e2;
+    }
+    .score {
+      margin-top: 0.2rem;
+      font-size: 0.95rem;
+      font-weight: 650;
+      color: var(--mute);
+      letter-spacing: 0.02em;
+    }
+    #status {
+      margin: 1.1rem 0 0;
+      font-size: 0.92rem;
+      line-height: 1.4;
+      color: var(--mute);
+    }
+    .err { color: #ffb4a8; }
+    .empty {
+      margin-top: 1.5rem;
+      font-size: 1.2rem;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>NFL</h1>
+    <div id="week-label">Schedule</div>
+    <nav id="controls" aria-label="Week"></nav>
+  </header>
+  <main id="board"></main>
+  <p id="status"></p>
+  <script>
+    const ESPN = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard';
+    const TZ = 'America/Chicago';
+    const FETCH_MS = 8000;
+
+    const el = {
+      label: document.getElementById('week-label'),
+      controls: document.getElementById('controls'),
+      board: document.getElementById('board'),
+      status: document.getElementById('status'),
+    };
+
+    const state = {
+      live: false,
+      fetchedAt: null,
+      calendar: [],
+      boards: new Map(), // key st-week
+      view: null,        // {seasontype, week}
+      current: null,     // calendar "now"
+      error: null,
+    };
+
+    function key(st, week) { return `${st}-${week}`; }
+
+    function putBoard(st, week, scoreboard) {
+      state.boards.set(key(st, week), scoreboard);
+      const cal = scoreboard?.leagues?.[0]?.calendar;
+      if (Array.isArray(cal) && cal.length) state.calendar = cal;
+    }
+
+    function parseWhen(iso) {
+      if (!iso) return NaN;
+      return Date.parse(iso);
+    }
+
+    function findCurrent(now = Date.now()) {
+      for (const cal of state.calendar) {
+        const c0 = parseWhen(cal.startDate);
+        const c1 = parseWhen(cal.endDate);
+        if (!(now >= c0 && now <= c1)) continue;
+        const st = Number(cal.value);
+        for (const e of cal.entries || []) {
+          const a = parseWhen(e.startDate);
+          const b = parseWhen(e.endDate);
+          if (now >= a && now <= b) {
+            return { seasontype: st, week: Number(e.value), label: e.label, detail: e.detail, seasonLabel: cal.label };
+          }
+        }
+        return { seasontype: st, week: null, label: cal.label, seasonLabel: cal.label };
+      }
+      return null;
+    }
+
+    function nextAfter(cur) {
+      if (!cur) return null;
+      const flat = [];
+      for (const cal of state.calendar) {
+        for (const e of cal.entries || []) {
+          flat.push({
+            seasontype: Number(cal.value),
+            week: Number(e.value),
+            label: e.label,
+            detail: e.detail,
+            seasonLabel: cal.label,
+            start: parseWhen(e.startDate),
+          });
+        }
+      }
+      flat.sort((a, b) => a.start - b.start);
+      const i = flat.findIndex((x) => x.seasontype === cur.seasontype && x.week === cur.week);
+      return i >= 0 ? flat[i + 1] || null : null;
+    }
+
+    function weekMeta(st, week) {
+      for (const cal of state.calendar) {
+        if (Number(cal.value) !== Number(st)) continue;
+        for (const e of cal.entries || []) {
+          if (Number(e.value) === Number(week)) {
+            return { seasontype: Number(st), week: Number(week), label: e.label, detail: e.detail, seasonLabel: cal.label };
+          }
+        }
+        return { seasontype: Number(st), week: Number(week), label: cal.label, seasonLabel: cal.label };
+      }
+      const names = { 1: 'Preseason', 2: 'Regular season', 3: 'Postseason' };
+      return {
+        seasontype: Number(st),
+        week: Number(week),
+        label: `${names[st] || 'Season'} week ${week}`,
+        seasonLabel: names[st] || 'Season',
+      };
+    }
+
+    function fmtTime(iso) {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      const s = new Intl.DateTimeFormat('en-US', {
+        timeZone: TZ,
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      }).format(d);
+      return s + ' CT';
+    }
+
+    function fmtStamp(iso) {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso || '';
+      return new Intl.DateTimeFormat('en-US', {
+        timeZone: TZ,
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      }).format(d) + ' CT';
+    }
+
+    function station(comp) {
+      const national = [];
+      const other = [];
+      for (const b of comp.broadcasts || []) {
+        const names = b.names || [];
+        if (String(b.market || '').toLowerCase() === 'national') national.push(...names);
+        else other.push(...names);
+      }
+      if (!national.length && !other.length) {
+        for (const g of comp.geoBroadcasts || []) {
+          const n = g.media && g.media.shortName;
+          if (!n) continue;
+          if (String(g.market && g.market.type || '').toLowerCase() === 'national') national.push(n);
+          else other.push(n);
+        }
+      }
+      if (!national.length && !other.length && comp.broadcast) {
+        other.push(comp.broadcast);
+      }
+      const list = [];
+      for (const n of (national.length ? national : other)) {
+        if (n && !list.includes(n)) list.push(n);
+      }
+      return list.length ? list.join(' · ') : 'TBD';
+    }
+
+    function side(comp, which) {
+      return (comp.competitors || []).find((c) => c.homeAway === which) || {};
+    }
+
+    function abbr(c) {
+      return (c.team && (c.team.abbreviation || c.team.shortDisplayName || c.team.name)) || '?';
+    }
+
+    async function fetchTimeout(url) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), FETCH_MS);
+      try {
+        const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return await res.json();
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    async function tryLive(st, week) {
+      const u = new URL(ESPN);
+      if (st) u.searchParams.set('seasontype', st);
+      if (week) u.searchParams.set('week', week);
+      const data = await fetchTimeout(u.toString());
+      if (!data || !Array.isArray(data.events)) throw new Error('bad scoreboard');
+      const gotSt = data.season && data.season.type;
+      const gotWk = data.week && data.week.number;
+      putBoard(gotSt || st, gotWk || week, data);
+      state.live = true;
+      state.fetchedAt = new Date().toISOString();
+      state.error = null;
+      return data;
+    }
+
+    async function loadFallback() {
+      const data = await fetchTimeout('./week.json');
+      state.live = false;
+      state.fetchedAt = data.fetchedAt || null;
+      for (const b of data.boards || []) {
+        putBoard(b.seasontype, b.week, b.scoreboard);
+      }
+      if (data.scoreboard) {
+        const st = data.defaultSeasonType || data.scoreboard.season?.type;
+        const wk = data.defaultWeek || data.scoreboard.week?.number;
+        putBoard(st, wk, data.scoreboard);
+      }
+      return data;
+    }
+
+    function renderControls() {
+      const cur = state.current;
+      const view = state.view;
+      const inRegular = cur && cur.seasontype === 2;
+      el.controls.innerHTML = '';
+      el.controls.className = inRegular ? 'weeks' : '';
+
+      if (inRegular) {
+        const cal = state.calendar.find((c) => Number(c.value) === 2);
+        const entries = (cal && cal.entries) || [];
+        for (const e of entries) {
+          const btn = document.createElement('button');
+          const wk = Number(e.value);
+          btn.textContent = String(wk);
+          btn.setAttribute('aria-pressed', String(view && view.seasontype === 2 && view.week === wk));
+          btn.addEventListener('click', () => setView(2, wk));
+          el.controls.appendChild(btn);
+        }
+        return;
+      }
+
+      const thisBtn = document.createElement('button');
+      thisBtn.textContent = 'This week';
+      thisBtn.setAttribute('aria-pressed', String(view && cur && view.seasontype === cur.seasontype && view.week === cur.week));
+      thisBtn.addEventListener('click', () => {
+        if (cur) setView(cur.seasontype, cur.week);
+      });
+      el.controls.appendChild(thisBtn);
+
+      const nxt = nextAfter(cur);
+      const hasReg = [...state.boards.keys()].some((k) => k.startsWith('2-')) ||
+        state.calendar.some((c) => Number(c.value) === 2 && (c.entries || []).length);
+      if (hasReg) {
+        const reg = document.createElement('button');
+        const regWeek = (nxt && nxt.seasontype === 2) ? nxt.week : 1;
+        reg.textContent = 'Regular season';
+        reg.setAttribute('aria-pressed', String(view && view.seasontype === 2));
+        reg.addEventListener('click', () => setView(2, regWeek));
+        el.controls.appendChild(reg);
+      } else if (nxt) {
+        const nb = document.createElement('button');
+        nb.textContent = 'Next week';
+        nb.setAttribute('aria-pressed', String(view && view.seasontype === nxt.seasontype && view.week === nxt.week));
+        nb.addEventListener('click', () => setView(nxt.seasontype, nxt.week));
+        el.controls.appendChild(nb);
+      }
+    }
+
+    function renderBoard() {
+      const view = state.view;
+      const meta = view ? weekMeta(view.seasontype, view.week) : null;
+      el.label.textContent = meta ? (meta.detail ? `${meta.label}` : meta.label) : 'Schedule';
+      renderControls();
+
+      const sb = view ? state.boards.get(key(view.seasontype, view.week)) : null;
+      el.board.innerHTML = '';
+      if (!sb) {
+        const p = document.createElement('p');
+        p.className = 'empty';
+        p.textContent = 'No list for this week.';
+        el.board.appendChild(p);
+        renderStatus(true);
+        return;
+      }
+      const events = [...(sb.events || [])].sort((a, b) => parseWhen(a.date) - parseWhen(b.date));
+      if (!events.length) {
+        const p = document.createElement('p');
+        p.className = 'empty';
+        p.textContent = 'No games on this list.';
+        el.board.appendChild(p);
+        renderStatus(false);
+        return;
+      }
+      for (const ev of events) {
+        const comp = (ev.competitions || [])[0] || {};
+        const away = side(comp, 'away');
+        const home = side(comp, 'home');
+        const st = (comp.status || ev.status || {}).type || {};
+        const live = st.state === 'in' || st.name === 'STATUS_IN_PROGRESS';
+        const done = st.completed || st.state === 'post' || st.name === 'STATUS_FINAL';
+        const row = document.createElement('article');
+        row.className = 'game';
+        const match = document.createElement('div');
+        match.className = 'matchup';
+        match.textContent = `${abbr(away)} @ ${abbr(home)}`;
+        const time = document.createElement('div');
+        time.className = 'time' + (live ? ' live' : '');
+        if (live) {
+          const clock = (comp.status || ev.status || {}).displayClock;
+          const period = (comp.status || ev.status || {}).period;
+          time.textContent = period ? `LIVE  Q${period} ${clock || ''}`.trim() : 'LIVE';
+        } else {
+          time.textContent = fmtTime(comp.date || ev.date);
+        }
+        const sta = document.createElement('div');
+        sta.className = 'station';
+        sta.textContent = station(comp);
+        row.append(match, time, sta);
+        if (live || done) {
+          const sc = document.createElement('div');
+          sc.className = 'score';
+          const a = away.score ?? '';
+          const h = home.score ?? '';
+          sc.textContent = done ? `Final  ${a}–${h}` : `${a}–${h}`;
+          row.appendChild(sc);
+        }
+        el.board.appendChild(row);
+      }
+      renderStatus(false);
+    }
+
+    function renderStatus(missing) {
+      const bits = [];
+      if (!state.live) {
+        const when = state.fetchedAt ? fmtStamp(state.fetchedAt) : 'unknown';
+        bits.push(`Couldn’t refresh. Last good list: ${when}.`);
+      } else if (state.fetchedAt) {
+        bits.push('Live ESPN · ' + fmtStamp(state.fetchedAt));
+      }
+      bits.push('Times CT. Local blackouts can differ from this list.');
+      el.status.className = state.live ? '' : 'err';
+      el.status.textContent = bits.join(' ');
+    }
+
+    async function setView(st, week) {
+      state.view = { seasontype: Number(st), week: Number(week) };
+      renderBoard();
+      try {
+        await tryLive(st, week);
+        renderBoard();
+      } catch (err) {
+        state.live = false;
+        renderBoard();
+      }
+    }
+
+    async function boot() {
+      try {
+        await loadFallback();
+      } catch (e) {
+        el.status.className = 'err';
+        el.status.textContent = 'Couldn’t load a schedule. No invented games.';
+      }
+      state.current = findCurrent() || (state.boards.size ? weekMeta(
+        Number([...state.boards.keys()][0].split('-')[0]),
+        Number([...state.boards.keys()][0].split('-')[1])
+      ) : null);
+      if (!state.view && state.current) {
+        state.view = { seasontype: state.current.seasontype, week: state.current.week };
+      }
+      renderBoard();
+      if (state.view) {
+        try {
+          await tryLive(state.view.seasontype, state.view.week);
+          state.current = findCurrent() || state.current;
+          renderBoard();
+        } catch (_) {
+          state.live = false;
+          renderBoard();
+        }
+      }
+    }
+
+    boot();
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js');
+    }
+  </script>
+</body>
+</html>
